@@ -1,4 +1,5 @@
 import Foundation
+import LodyCore
 import UIKit
 import XCTest
 @testable import LodyKit
@@ -559,5 +560,56 @@ final class SessionMoreMenuTests: XCTestCase {
     XCTAssertEqual(controller.chat.pageHeaderHeight, 56)
     XCTAssertGreaterThanOrEqual(controller.view.safeAreaInsets.top, 59)
     XCTAssertEqual(header.frame.minY, controller.view.safeAreaInsets.top, accuracy: 0.5)
+  }
+
+  func testCopyMarkdownForwardsThroughMessageIdAndDropsResultAfterWorkspaceSwitch() async {
+    let session = SessionItem(id: "s-copy", title: "Copy", status: "idle")
+    var workspaceId = "ws-initial"
+    var capturedParams: [RuntimeContract.ConversationMarkdownParams] = []
+    let readyResult = RuntimeContract.ConversationMarkdownResult.ready(.init(
+      markdown: "## Prefix\n",
+      estimatedTokens: 64,
+      overBudget: false,
+      toolCallsCollapsed: false,
+      thinkingTruncated: false,
+      terminalTrimmed: false,
+      toolResultsTruncated: 0
+    ))
+    let controller = SessionController(
+      sessionId: session.id,
+      source: SessionSource(changes: [], read: {
+        SessionListState(
+          userId: "user-1",
+          workspaceId: workspaceId,
+          workspaces: [AuthWorkspace(id: workspaceId, name: "Workspace", slug: "ws", image: nil)],
+          catalog: SessionCatalog(sessions: [session])
+        )
+      }, write: { _, _, _ in }),
+      feed: SessionFeedService(watch: { _, _ in {} }, reconnect: { _ in }, cached: { _, _, _ in nil }),
+      previewCache: SessionPreviewCache(observeMemoryWarning: false)
+    )
+    controller.copyService = SessionCopyService(
+      workspacePath: { _, _ in nil },
+      markdown: { params in
+        capturedParams.append(params)
+        return readyResult
+      }
+    )
+
+    let copied = await controller.copyMarkdown(throughMessageId: "turn-2")
+    XCTAssertTrue(copied)
+    XCTAssertEqual(capturedParams.last?.throughMessageId, "turn-2")
+
+    // If workspace switches while markdown export is in flight, discard the stale result.
+    controller.copyService = SessionCopyService(
+      workspacePath: { _, _ in nil },
+      markdown: { params in
+        capturedParams.append(params)
+        workspaceId = "ws-other"
+        return readyResult
+      }
+    )
+    let staleCopied = await controller.copyMarkdown(throughMessageId: "turn-2")
+    XCTAssertFalse(staleCopied)
   }
 }
