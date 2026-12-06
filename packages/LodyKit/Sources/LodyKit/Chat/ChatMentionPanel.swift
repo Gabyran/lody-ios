@@ -92,7 +92,10 @@ final class ChatMentionPanel: UIView {
   private var browserDraft: (text: String, range: NSRange)?
   private weak var input: UITextView?
   private(set) var showing = false
+  private var lastOpenedFileScope = false
   var onChange: (() -> Void)?
+  /// Fired when the panel opens in an `@` (unscoped or file) context so the host can lazy-load `@file`.
+  var onOpen: (() -> Void)?
   /// Kept for hosts that still route a category to a page; the docked panel never asks.
   var onBrowse: (([String: String]) -> Void)?
   /// Reads a prompt shortcut's body by id, so choosing one writes the body (web); without it, or
@@ -361,11 +364,15 @@ final class ChatMentionPanel: UIView {
   }
 
   private func setShowing(_ value: Bool, animated: Bool = true) {
+    let isFileScope = value && (scoped == nil || scoped == "file")
+    let enteredFileScope = isFileScope && !lastOpenedFileScope
+    lastOpenedFileScope = isFileScope
     let height = value ? Self.dockHeight : 0
     let changed = showing != value || panelHeight != height
     showing = value
     panelHeight = height
     if value { isHidden = false }
+    if enteredFileScope { onOpen?() }
     guard changed else { return }
     let apply = { self.alpha = value ? 1 : 0 }
     if animated && window != nil && !UIAccessibility.isReduceMotionEnabled {

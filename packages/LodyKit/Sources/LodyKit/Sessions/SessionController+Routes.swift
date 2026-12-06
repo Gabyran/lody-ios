@@ -214,6 +214,7 @@ extension SessionController {
     guard !state.workspaceId.isEmpty, !state.userId.isEmpty else {
       guard mentions != nil else { return }
       mentions = nil
+      chat.composer.mentionStore = nil
       chat.composer.setMentionItems("null")
       return
     }
@@ -229,6 +230,7 @@ extension SessionController {
       chat.composer.setMentionItems(store.composerItemsJSON())
     }
     mentions = store
+    chat.composer.mentionStore = store
     chat.composer.setMentionItems(store.composerItemsJSON())
     store.preload()
   }

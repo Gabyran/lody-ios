@@ -355,6 +355,7 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
     }
     guard let machineId = page.machine?.id, !machineId.isEmpty else {
       mentions = nil
+      input.composer.mentionStore = nil
       input.composer.setMentionItems("null")
       return
     }
@@ -369,6 +370,7 @@ class CreateSessionHostController: UIViewController, LodyPageOwnedHeader {
       input.composer.setMentionItems(store.composerItemsJSON())
     }
     mentions = store
+    input.composer.mentionStore = store
     input.composer.setMentionItems(store.composerItemsJSON())
     store.preload()
   }

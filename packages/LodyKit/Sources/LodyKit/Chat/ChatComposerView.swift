@@ -786,6 +786,9 @@ final class ChatComposerView: UIView, UITextViewDelegate {
   }
   var onPreview: ((String) -> Void)?
   var onMentionBrowse: (([String: String]) -> Void)?
+  #if !LODY_SHARE_EXTENSION
+  weak var mentionStore: MentionCatalogStore?
+  #endif
   private var mentionResultID = ""
   private var mentionNeedsFocus = false
   var onComposerOptionChange: (([String: Any]) -> Void)?
@@ -997,6 +1000,7 @@ final class ChatComposerView: UIView, UITextViewDelegate {
     queueView.onHeightChange = { [weak self] in self?.updateComposer() }
     mentionPanel.onBrowse = { [weak self] in self?.onMentionBrowse?($0) }
     #if !LODY_SHARE_EXTENSION
+    mentionPanel.onOpen = { [weak self] in self?.mentionStore?.ensureFileCatalogLoaded() }
     // Choosing a prompt shortcut writes its body (web); the Share Extension has no runtime.
     mentionPanel.loadShortcut = { id in try await PromptShortcutsController.body(id: id) }
     #endif
