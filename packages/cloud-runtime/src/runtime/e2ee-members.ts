@@ -1,0 +1,1363 @@
+import type {
+  E2eeInviteCreateParams,
+  E2eeInviteCreateResult,
+  E2eeInviteDecideParams,
+  E2eeInviteDecideResult,
+  E2eeInviteJoinParams,
+  E2eeInviteJoinResult,
+  E2eeInviteListPendingParams,
+  E2eeInviteListPendingResult,
+  E2eePendingJoinRequest,
+  E2eeReplaceCheckpointParams,
+  E2eeReplaceCheckpointResult,
+} from '../contract/e2ee.ts';
+import type { z } from 'zod/v4';
+import { ContractError } from './channel.ts';
+import type { RuntimeContext } from './handlers/context.ts';
+import {
+  CUSTODY_SLOT_NAME,
+  assertDistinctDeviceSeeds,
+  base64ToBytes,
+  bytesToBase64,
+  bytesToHex,
+  hexToBytes,
+  loadUpstreamE2ee,
+  sealCustodySlot,
+  type DeviceKeyTriad,
+  type E2eeHostBridge,
+  type E2eeSessionController,
+  type UpstreamE2eeModule,
+  type WorkspaceKeyMaterial,
+} from './e2ee-session.ts';
+
+type SealedDeviceStatePayload = Parameters<typeof sealCustodySlot>[3];
+
+const MEMBER_LINK_SECRETS_SLOT = 'member.invite.secrets.v1';
+const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CUSTODY_IV_BYTES = 12;
+const RECOVERY_PBKDF2_MIN_ITERATIONS = 100_000;
+
+export type JoinRequestMacStatus = 'verified' | 'tampered' | 'unverified';
+
+interface StoredLinkSecretEntry {
+  linkSecret: string;
+  genesisHash: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+interface SealedLinkSecretsPayload {
+  v: 1;
+  workspaceId: string;
+  secrets: Record<string, StoredLinkSecretEntry>;
+}
+
+interface MemberOfferWire {
+  version: 2;
+  workspaceId: string;
+  genesisHash: string;
+  endorser: string;
+  token: string;
+  mode: 'email' | 'link';
+  expiresAt: number;
+  checkpointPosition: number;
+  checkpointHash: string;
+  signature?: string;
+}
+
+interface MemberRequestWire {
+  id?: string;
+  requestId: string;
+  workspaceId: string;
+  accountId: string;
+  keyPackageHex: string;
+  signingPublicKey?: string;
+  source?: 'email' | 'link';
+  state?: string;
+  createdAt?: number;
+  expiresAt: number;
+  applicantName?: string;
+  applicantEmail?: string;
+  offer: MemberOfferWire;
+  requestMac?: string | null;
+}
+
+interface LedgerHistoryPageWire {
+  genesisHash?: string;
+  checkpoint?: { headHash: string; length: number };
+  recordsHex?: string[];
+  position?: number;
+  headHash?: string;
+  epoch?: number;
+}
+
+interface PairingApprovalClaimWire {
+  status?: string;
+  approval?: {
+    requestDigestHex: string;
+    approverDeviceIdHex: string;
+    rows: Array<{
+      genesisHex: string;
+      admissionRecordHashHex: string;
+    }>;
+  };
+  approvalTagHex?: string;
+  epochKeyBase64?: string;
+}
+
+interface EncryptedRecoveryBundleWire {
+  v: 1;
+  workspaceId: string;
+  genesisHash: string;
+  saltBase64: string;
+  ivBase64: string;
+  iterations?: number;
+  ciphertextBase64: string;
+}
+
+interface DecryptedRecoveryPayload {
+  workspaceId: string;
+  genesisHash: string;
+  epoch: number;
+  epochKeyBase64: string;
+  seedsBase64?: {
+    signatureSeedBase64: string;
+    encryptionSeedBase64: string;
+    transportSeedBase64: string;
+  };
+}
+
+export interface E2eeMembersDeps {
+  bridge: E2eeHostBridge;
+  e2ee: E2eeSessionController;
+  getAccountId: () => string;
+  loadUpstream?: () => Promise<UpstreamE2eeModule>;
+  now?: () => number;
+}
+
+function randomHex(byteLength: number): string {
+  return bytesToHex(crypto.getRandomValues(new Uint8Array(byteLength)));
+}
+
+function generateDistinctSeeds(): DeviceKeyTriad {
+  const seeds: DeviceKeyTriad = {
+    signatureSeed: crypto.getRandomValues(new Uint8Array(32)),
+    encryptionSeed: crypto.getRandomValues(new Uint8Array(32)),
+    transportSeed: crypto.getRandomValues(new Uint8Array(32)),
+  };
+  assertDistinctDeviceSeeds(seeds);
+  return seeds;
+}
+
+/**
+ * Derives the canonical 32-byte device ID and key bundle from independent seeds
+ * via upstream `e2eeProtocol.deriveDeviceKeySet`.
+ */
+function deriveCanonicalDeviceIdentity(
+  upstream: UpstreamE2eeModule,
+  seeds: DeviceKeyTriad,
+): { deviceId: string; deviceIdBytes: Uint8Array } {
+  assertDistinctDeviceSeeds(seeds);
+  const res = upstream.e2eeProtocol.deriveDeviceKeySet(seeds);
+  if (res._tag !== 'Success') {
+    throw new ContractError('e2ee_device_key_derivation_failed', false);
+  }
+  const deviceIdBytes = res.success.deviceId as Uint8Array;
+  if (
+    !(deviceIdBytes instanceof Uint8Array) ||
+    deviceIdBytes.byteLength !== 32
+  ) {
+    throw new ContractError('e2ee_invalid_device_id', false);
+  }
+  return {
+    deviceId: bytesToHex(deviceIdBytes),
+    deviceIdBytes,
+  };
+}
+
+/**
+ * Cryptographically verifies a signed ledger history page via upstream
+ * `e2eeProtocol.verifyLedger`. Fails closed on any missing or invalid record.
+ */
+function verifySignedLedgerPage(
+  upstream: UpstreamE2eeModule,
+  page: LedgerHistoryPageWire | undefined,
+  expectedGenesisHash: string,
+): {
+  verifiedLedger: unknown;
+  ledgerHead: string;
+  ledgerPosition: number;
+  epoch: number;
+} {
+  if (
+    !page ||
+    !page.genesisHash ||
+    page.genesisHash.toLowerCase() !== expectedGenesisHash.toLowerCase() ||
+    !page.checkpoint?.headHash ||
+    typeof page.checkpoint.length !== 'number' ||
+    page.checkpoint.length < 1 ||
+    !Array.isArray(page.recordsHex) ||
+    page.recordsHex.length === 0
+  ) {
+    throw new ContractError('e2ee_invalid_ledger_page', false);
+  }
+  const anchorRes = upstream.e2eeProtocol.Bytes.genesisHash(
+    hexToBytes(page.genesisHash),
+  );
+  const tipHashRes = upstream.e2eeProtocol.Bytes.recordHash(
+    hexToBytes(page.checkpoint.headHash),
+  );
+  if (anchorRes._tag !== 'Success' || tipHashRes._tag !== 'Success') {
+    throw new ContractError('e2ee_invalid_ledger_anchor', false);
+  }
+  const records = page.recordsHex.map((h) => hexToBytes(h));
+  const verifyRes = upstream.e2eeProtocol.verifyLedger({
+    anchor: anchorRes.success,
+    records,
+    checkpoint: {
+      head: tipHashRes.success,
+      length: page.checkpoint.length,
+    },
+  });
+  if (verifyRes._tag !== 'Success') {
+    const upgradeHalt = upstream.e2eeCore.upgradeHaltOf?.(verifyRes.failure);
+    if (upgradeHalt) {
+      throw new ContractError('e2ee_upgrade_required', false);
+    }
+    throw new ContractError('e2ee_ledger_verification_failed', false);
+  }
+  const verifiedLedger = verifyRes.success;
+  const inspected =
+    typeof verifiedLedger.inspectState === 'function'
+      ? verifiedLedger.inspectState()
+      : undefined;
+  const epoch =
+    typeof inspected?.epoch === 'number' ? inspected.epoch : (page.epoch ?? 0);
+  const ledgerPosition =
+    typeof page.position === 'number' ? page.position : page.checkpoint.length;
+  return {
+    verifiedLedger,
+    ledgerHead: page.checkpoint.headHash,
+    ledgerPosition,
+    epoch,
+  };
+}
+
+function recoveryBundleAad(
+  workspaceId: string,
+  genesisHash: string,
+): Uint8Array<ArrayBuffer> {
+  const bytes = new TextEncoder().encode(
+    JSON.stringify(['lody-e2ee-recovery-bundle-v1', workspaceId, genesisHash]),
+  );
+  const out = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  out.set(bytes);
+  return out;
+}
+
+/**
+ * Authenticates and decrypts a password-protected recovery bundle JSON using
+ * PBKDF2-SHA256 + AES-256-GCM bound to `(workspaceId, genesisHash)`.
+ */
+async function verifyAndDecryptRecoveryBundle(
+  bundleJson: string,
+  password: string | undefined,
+  expectedWorkspaceId: string,
+  expectedGenesisHash: string,
+): Promise<{
+  epoch: number;
+  epochKeyBytes: Uint8Array;
+  seeds?: DeviceKeyTriad;
+}> {
+  if (!password || password.length === 0) {
+    throw new ContractError('e2ee_recovery_password_required', false);
+  }
+  let parsed: EncryptedRecoveryBundleWire;
+  try {
+    parsed = JSON.parse(bundleJson) as EncryptedRecoveryBundleWire;
+  } catch {
+    throw new ContractError('e2ee_invalid_recovery_bundle', false);
+  }
+  if (
+    !parsed ||
+    parsed.v !== 1 ||
+    parsed.workspaceId !== expectedWorkspaceId ||
+    typeof parsed.genesisHash !== 'string' ||
+    parsed.genesisHash.toLowerCase() !== expectedGenesisHash.toLowerCase() ||
+    typeof parsed.saltBase64 !== 'string' ||
+    typeof parsed.ivBase64 !== 'string' ||
+    typeof parsed.ciphertextBase64 !== 'string'
+  ) {
+    throw new ContractError('e2ee_invalid_recovery_bundle', false);
+  }
+  const salt = base64ToBytes(parsed.saltBase64);
+  const iv = base64ToBytes(parsed.ivBase64);
+  const ciphertext = base64ToBytes(parsed.ciphertextBase64);
+  const iterations = parsed.iterations ?? RECOVERY_PBKDF2_MIN_ITERATIONS;
+  if (
+    salt.byteLength < 16 ||
+    iv.byteLength !== 12 ||
+    ciphertext.byteLength <= 16 ||
+    !Number.isSafeInteger(iterations) ||
+    iterations < RECOVERY_PBKDF2_MIN_ITERATIONS
+  ) {
+    throw new ContractError('e2ee_invalid_recovery_bundle', false);
+  }
+  const passwordBytes = new TextEncoder().encode(password);
+  try {
+    const baseKey = await crypto.subtle.importKey(
+      'raw',
+      passwordBytes,
+      'PBKDF2',
+      false,
+      ['deriveKey'],
+    );
+    const aesKey = await crypto.subtle.deriveKey(
+      {
+        name: 'PBKDF2',
+        salt: salt as Uint8Array<ArrayBuffer>,
+        iterations,
+        hash: 'SHA-256',
+      },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['decrypt'],
+    );
+    let decrypted: Uint8Array;
+    try {
+      decrypted = new Uint8Array(
+        await crypto.subtle.decrypt(
+          {
+            name: 'AES-GCM',
+            iv: iv as Uint8Array<ArrayBuffer>,
+            additionalData: recoveryBundleAad(
+              expectedWorkspaceId,
+              expectedGenesisHash,
+            ),
+          },
+          aesKey,
+          ciphertext as Uint8Array<ArrayBuffer>,
+        ),
+      );
+    } catch {
+      throw new ContractError('e2ee_recovery_bundle_auth_failed', false);
+    }
+    try {
+      const payload = JSON.parse(
+        new TextDecoder().decode(decrypted),
+      ) as DecryptedRecoveryPayload;
+      if (
+        !payload ||
+        payload.workspaceId !== expectedWorkspaceId ||
+        typeof payload.genesisHash !== 'string' ||
+        payload.genesisHash.toLowerCase() !==
+          expectedGenesisHash.toLowerCase() ||
+        typeof payload.epochKeyBase64 !== 'string'
+      ) {
+        throw new ContractError('e2ee_invalid_recovery_bundle', false);
+      }
+      const epochKeyBytes = base64ToBytes(payload.epochKeyBase64);
+      if (epochKeyBytes.byteLength !== 32) {
+        epochKeyBytes.fill(0);
+        throw new ContractError('e2ee_invalid_recovery_bundle', false);
+      }
+      let seeds: DeviceKeyTriad | undefined;
+      if (payload.seedsBase64) {
+        seeds = {
+          signatureSeed: base64ToBytes(payload.seedsBase64.signatureSeedBase64),
+          encryptionSeed: base64ToBytes(
+            payload.seedsBase64.encryptionSeedBase64,
+          ),
+          transportSeed: base64ToBytes(payload.seedsBase64.transportSeedBase64),
+        };
+        assertDistinctDeviceSeeds(seeds);
+      }
+      return {
+        epoch: typeof payload.epoch === 'number' ? payload.epoch : 0,
+        epochKeyBytes,
+        seeds,
+      };
+    } finally {
+      decrypted.fill(0);
+    }
+  } finally {
+    passwordBytes.fill(0);
+  }
+}
+
+function normalizeSafetyNumber(value: string): string {
+  return value.replace(/[\s-]+/g, '').toUpperCase();
+}
+
+export async function deriveSafetyNumberFromHex(
+  materialHex: string,
+): Promise<string> {
+  const encoded = new TextEncoder().encode(
+    `lody-e2ee/safety-number/v1\0${materialHex}`,
+  );
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoded));
+  const groups: string[] = [];
+  for (let i = 0; i < 6; i += 1) {
+    const n =
+      ((digest[i * 4]! << 24) |
+        (digest[i * 4 + 1]! << 16) |
+        (digest[i * 4 + 2]! << 8) |
+        digest[i * 4 + 3]!) >>>
+      0;
+    groups.push(String(n % 100000).padStart(5, '0'));
+  }
+  return groups.join(' ');
+}
+
+function secretSlotAad(
+  accountId: string,
+  workspaceId: string,
+): Uint8Array<ArrayBuffer> {
+  const bytes = new TextEncoder().encode(
+    JSON.stringify([
+      'lody-ios-member-secrets-v1',
+      accountId,
+      workspaceId,
+      MEMBER_LINK_SECRETS_SLOT,
+    ]),
+  );
+  const out = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  out.set(bytes);
+  return out;
+}
+
+async function readLinkSecrets(
+  bridge: E2eeHostBridge,
+  accountId: string,
+  workspaceId: string,
+): Promise<Record<string, StoredLinkSecretEntry>> {
+  const slotReply = await bridge.custody({
+    operation: 'readSlot',
+    accountId,
+    workspaceId,
+    slot: MEMBER_LINK_SECRETS_SLOT,
+  });
+  if (!slotReply.ok || !slotReply.dataBase64) return {};
+  const wrapped = base64ToBytes(slotReply.dataBase64);
+  if (wrapped.byteLength <= CUSTODY_IV_BYTES + 16) {
+    throw new ContractError('e2ee_custody_corrupt', false);
+  }
+  const kekReply = await bridge.custody({
+    operation: 'getOrCreateKek',
+    accountId,
+  });
+  if (!kekReply.ok || !kekReply.keyBase64) {
+    throw new ContractError('e2ee_custody_kek_unavailable', false);
+  }
+  const rawKek = base64ToBytes(kekReply.keyBase64);
+  if (rawKek.byteLength !== 32) {
+    rawKek.fill(0);
+    throw new ContractError('e2ee_custody_kek_invalid', false);
+  }
+  try {
+    const key = await crypto.subtle.importKey(
+      'raw',
+      rawKek as Uint8Array<ArrayBuffer>,
+      'AES-GCM',
+      false,
+      ['decrypt'],
+    );
+    const iv = new Uint8Array(wrapped.subarray(0, CUSTODY_IV_BYTES));
+    const ciphertext = new Uint8Array(wrapped.subarray(CUSTODY_IV_BYTES));
+    const decrypted = new Uint8Array(
+      await crypto.subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv,
+          additionalData: secretSlotAad(accountId, workspaceId),
+        },
+        key,
+        ciphertext,
+      ),
+    );
+    try {
+      const parsed = JSON.parse(
+        new TextDecoder().decode(decrypted),
+      ) as SealedLinkSecretsPayload;
+      if (parsed.v !== 1 || parsed.workspaceId !== workspaceId) {
+        throw new ContractError('e2ee_custody_corrupt', false);
+      }
+      return parsed.secrets ?? {};
+    } finally {
+      decrypted.fill(0);
+    }
+  } finally {
+    rawKek.fill(0);
+  }
+}
+
+async function writeLinkSecrets(
+  bridge: E2eeHostBridge,
+  accountId: string,
+  workspaceId: string,
+  secrets: Record<string, StoredLinkSecretEntry>,
+): Promise<void> {
+  const keys = Object.keys(secrets);
+  if (keys.length === 0) {
+    await bridge.custody({
+      operation: 'deleteSlot',
+      accountId,
+      workspaceId,
+      slot: MEMBER_LINK_SECRETS_SLOT,
+    });
+    return;
+  }
+  const kekReply = await bridge.custody({
+    operation: 'getOrCreateKek',
+    accountId,
+  });
+  if (!kekReply.ok || !kekReply.keyBase64) {
+    throw new ContractError('e2ee_custody_kek_unavailable', false);
+  }
+  const rawKek = base64ToBytes(kekReply.keyBase64);
+  if (rawKek.byteLength !== 32) {
+    rawKek.fill(0);
+    throw new ContractError('e2ee_custody_kek_invalid', false);
+  }
+  try {
+    const key = await crypto.subtle.importKey(
+      'raw',
+      rawKek as Uint8Array<ArrayBuffer>,
+      'AES-GCM',
+      false,
+      ['encrypt'],
+    );
+    const iv = crypto.getRandomValues(new Uint8Array(CUSTODY_IV_BYTES));
+    const payload: SealedLinkSecretsPayload = {
+      v: 1,
+      workspaceId,
+      secrets,
+    };
+    const plaintext = new TextEncoder().encode(JSON.stringify(payload));
+    const ciphertext = new Uint8Array(
+      await crypto.subtle.encrypt(
+        {
+          name: 'AES-GCM',
+          iv,
+          additionalData: secretSlotAad(accountId, workspaceId),
+        },
+        key,
+        plaintext,
+      ),
+    );
+    plaintext.fill(0);
+    const wrapped = new Uint8Array(CUSTODY_IV_BYTES + ciphertext.byteLength);
+    wrapped.set(iv, 0);
+    wrapped.set(ciphertext, CUSTODY_IV_BYTES);
+    const reply = await bridge.custody({
+      operation: 'writeSlot',
+      accountId,
+      workspaceId,
+      slot: MEMBER_LINK_SECRETS_SLOT,
+      dataBase64: bytesToBase64(wrapped),
+    });
+    if (!reply.ok) {
+      throw new ContractError('e2ee_custody_write_failed', true);
+    }
+  } finally {
+    rawKek.fill(0);
+  }
+}
+
+async function deleteLinkSecret(
+  bridge: E2eeHostBridge,
+  accountId: string,
+  workspaceId: string,
+  token: string,
+): Promise<void> {
+  const existing = await readLinkSecrets(bridge, accountId, workspaceId);
+  if (!(token in existing)) return;
+  delete existing[token];
+  await writeLinkSecrets(bridge, accountId, workspaceId, existing);
+}
+
+/**
+ * Classifies a pending member join request using the real upstream 0.21
+ * constant-time `verifyMemberJoinRequestMac` primitive.
+ */
+export function classifyJoinRequestMac(
+  upstream: UpstreamE2eeModule,
+  input: {
+    localLinkSecret: string | undefined;
+    workspaceId: string;
+    genesisHash: string;
+    token: string;
+    keyPackageHex: string;
+    requestMac: string | null | undefined;
+  },
+): JoinRequestMacStatus {
+  if (!input.localLinkSecret) {
+    return 'unverified';
+  }
+  const ok = upstream.e2eeMember.verifyMemberJoinRequestMac({
+    linkSecret: input.localLinkSecret,
+    workspaceId: input.workspaceId,
+    genesisHash: input.genesisHash,
+    token: input.token,
+    keyPackageHex: input.keyPackageHex,
+    requestMac: input.requestMac,
+  });
+  return ok ? 'verified' : 'tampered';
+}
+
+function parsePastedInviteInput(
+  params: z.output<typeof E2eeInviteJoinParams>,
+): {
+  token?: string;
+  memberOfferJson?: string;
+  shareSecret?: string;
+  workspaceId?: string;
+} {
+  let token = params.inviteToken?.trim();
+  let memberOfferJson = params.memberOffer?.trim();
+  let shareSecret = params.shareSecret?.trim();
+  let workspaceId = params.workspaceId?.trim();
+
+  if (token && (token.startsWith('https://') || token.startsWith('lody://'))) {
+    const hashIdx = token.indexOf('#');
+    const withoutFragment = hashIdx >= 0 ? token.slice(0, hashIdx) : token;
+    const rawFragment = hashIdx >= 0 ? token.slice(hashIdx + 1) : '';
+    if (rawFragment) {
+      const frag = new URLSearchParams(rawFragment);
+      if (!shareSecret) shareSecret = frag.get('s') ?? undefined;
+      if (!memberOfferJson) memberOfferJson = frag.get('e2ee') ?? undefined;
+    }
+    try {
+      const parsed = new URL(withoutFragment);
+      const segments = parsed.pathname.split('/').filter(Boolean);
+      if (
+        parsed.protocol === 'https:' &&
+        segments[0] === 'join' &&
+        segments[1]
+      ) {
+        token = segments[1];
+      } else if (parsed.protocol === 'lody:') {
+        const offerParam = parsed.searchParams.get('memberOffer');
+        if (offerParam && !memberOfferJson) memberOfferJson = offerParam;
+        token =
+          parsed.searchParams.get('inviteId') ??
+          parsed.searchParams.get('token') ??
+          undefined;
+      }
+      const ws = parsed.searchParams.get('workspace');
+      if (ws && !workspaceId) workspaceId = ws;
+    } catch {
+      // Leave token as-is for downstream validation to fail closed.
+    }
+  }
+  return { token, memberOfferJson, shareSecret, workspaceId };
+}
+
+async function callConvex<T>(
+  bridge: E2eeHostBridge,
+  kind: 'query' | 'mutation' | 'action',
+  path: string,
+  args: Record<string, unknown>,
+  workspaceId?: string,
+): Promise<T> {
+  const reply = await bridge.cloud({
+    transport: 'convex',
+    kind,
+    path,
+    ...(workspaceId ? { workspaceId } : {}),
+    args,
+  });
+  if (!reply.ok) {
+    throw new ContractError(
+      reply.errorCode ?? 'e2ee_cloud_failed',
+      reply.status !== undefined && reply.status >= 500,
+    );
+  }
+  return reply.value as T;
+}
+
+export function createE2eeMemberService(deps: E2eeMembersDeps) {
+  const getUpstream = deps.loadUpstream ?? loadUpstreamE2ee;
+  const now = deps.now ?? (() => Date.now());
+
+  async function e2eeInviteCreate(
+    params: z.output<typeof E2eeInviteCreateParams>,
+  ): Promise<z.input<typeof E2eeInviteCreateResult>> {
+    const accountId = deps.getAccountId();
+    if (!accountId) {
+      throw new ContractError('unauthenticated', false);
+    }
+    const material = deps.e2ee.requireUnlocked(params.workspaceId);
+    const upstream = await getUpstream();
+    const isEmail = Boolean(params.email && params.email.trim().length > 0);
+    const token = randomHex(16);
+    const expiresAt = now() + INVITE_TTL_MS;
+    const checkpointPosition = Math.floor(material.ledgerPosition / 129) * 129;
+    const checkpointHash =
+      checkpointPosition === 0 ? material.genesisHash : material.ledgerHead;
+
+    const offer: MemberOfferWire = {
+      version: 2,
+      workspaceId: params.workspaceId,
+      genesisHash: material.genesisHash,
+      endorser: material.deviceId,
+      token,
+      mode: isEmail ? 'email' : 'link',
+      expiresAt,
+      checkpointPosition,
+      checkpointHash,
+    };
+
+    // Never upload linkSecret to Convex: only the offer (and optional email) is sent.
+    await callConvex<{ offer: MemberOfferWire }>(
+      deps.bridge,
+      'mutation',
+      'e2eeMembers:createInvitation',
+      {
+        workspaceId: params.workspaceId,
+        deviceId: material.deviceId,
+        role: params.role,
+        offer,
+        ...(isEmail ? { email: params.email!.trim() } : {}),
+      },
+      params.workspaceId,
+    );
+
+    if (isEmail) {
+      return {
+        invitationId: token,
+        inviteUrl: `https://lody.ai/join/${token}`,
+        shareSecret: 'email',
+        expiresAt,
+      };
+    }
+
+    // Generate 128-bit out-of-band linkSecret using real upstream 0.21 primitive.
+    const linkSecret: string = upstream.e2eeMember.generateMemberLinkSecret();
+    const secrets = await readLinkSecrets(
+      deps.bridge,
+      accountId,
+      params.workspaceId,
+    );
+    secrets[token] = {
+      linkSecret,
+      genesisHash: material.genesisHash,
+      createdAt: now(),
+      expiresAt,
+    };
+    await writeLinkSecrets(deps.bridge, accountId, params.workspaceId, secrets);
+
+    return {
+      invitationId: token,
+      inviteUrl: `https://lody.ai/join/${token}#s=${linkSecret}`,
+      shareSecret: linkSecret,
+      expiresAt,
+    };
+  }
+
+  async function e2eeInviteJoin(
+    params: z.output<typeof E2eeInviteJoinParams>,
+  ): Promise<z.input<typeof E2eeInviteJoinResult>> {
+    const accountId = deps.getAccountId();
+    if (!accountId) {
+      throw new ContractError('unauthenticated', false);
+    }
+    const upstream = await getUpstream();
+    const parsed = parsePastedInviteInput(params);
+    let offer: MemberOfferWire | undefined;
+    if (parsed.memberOfferJson) {
+      try {
+        offer = JSON.parse(parsed.memberOfferJson) as MemberOfferWire;
+      } catch {
+        throw new ContractError('e2ee_invalid_member_offer', false);
+      }
+    }
+    const token = parsed.token ?? offer?.token;
+    if (!token) {
+      throw new ContractError('e2ee_invalid_invite_token', false);
+    }
+    if (!offer || !offer.workspaceId || !offer.genesisHash) {
+      const preview = await callConvex<
+        | { status: 'unavailable' }
+        | { status: 'available'; offer: MemberOfferWire }
+      >(deps.bridge, 'query', 'e2eeMembers:preview', { token });
+      if (!preview || preview.status !== 'available' || !preview.offer) {
+        throw new ContractError('e2ee_invite_unavailable', false);
+      }
+      offer = preview.offer;
+    }
+
+    const workspaceId = offer.workspaceId;
+    const genesisHash = offer.genesisHash;
+    const seeds = generateDistinctSeeds();
+    const { deviceId } = deriveCanonicalDeviceIdentity(upstream, seeds);
+    const keyPackageHex = bytesToHex(
+      new TextEncoder().encode(
+        JSON.stringify({
+          v: 2,
+          deviceId,
+          accountId,
+          label: params.deviceLabel ?? 'iOS',
+        }),
+      ),
+    );
+    const safetyNumber = await deriveSafetyNumberFromHex(keyPackageHex);
+
+    let requestMac: string | undefined;
+    let transientSecret = parsed.shareSecret;
+    if (transientSecret) {
+      const validSecret =
+        upstream.e2eeMember.parseMemberLinkSecret(transientSecret);
+      if (!validSecret) {
+        transientSecret = undefined;
+        seeds.signatureSeed.fill(0);
+        seeds.encryptionSeed.fill(0);
+        seeds.transportSeed.fill(0);
+        throw new ContractError('e2ee_invalid_link_secret', false);
+      }
+      validSecret.fill(0);
+      // Compute 64-char lowercase hex requestMac via real upstream 0.21 primitive.
+      requestMac = upstream.e2eeMember.computeMemberJoinRequestMac({
+        linkSecret: transientSecret,
+        workspaceId,
+        genesisHash,
+        token,
+        keyPackageHex,
+      });
+      // Immediately clear secret after computing requestMac; never persist or log.
+      transientSecret = undefined;
+    }
+
+    const submitted = await callConvex<MemberRequestWire>(
+      deps.bridge,
+      'mutation',
+      'e2eeMembers:submit',
+      {
+        token,
+        keyPackageHex,
+        ...(requestMac ? { requestMac } : {}),
+      },
+      workspaceId,
+    );
+
+    const sealedPending: SealedDeviceStatePayload = {
+      v: 2,
+      workspaceId,
+      genesisHash,
+      deviceId,
+      safetyNumber,
+      epoch: 0,
+      ledgerPosition: offer.checkpointPosition ?? 0,
+      ledgerHead: offer.checkpointHash ?? genesisHash,
+      signatureSeedBase64: bytesToBase64(seeds.signatureSeed),
+      encryptionSeedBase64: bytesToBase64(seeds.encryptionSeed),
+      transportSeedBase64: bytesToBase64(seeds.transportSeed),
+      epochKeysBase64: {},
+      pendingState: 'awaiting_approval',
+    };
+    await sealCustodySlot(deps.bridge, accountId, workspaceId, sealedPending);
+    seeds.signatureSeed.fill(0);
+    seeds.encryptionSeed.fill(0);
+    seeds.transportSeed.fill(0);
+
+    deps.bridge.emitState({
+      workspaceId,
+      state: 'awaiting_approval',
+      genesisHash,
+      deviceId,
+      safetyNumber,
+      reason: 'member_join_submitted',
+    });
+
+    return {
+      requestId: submitted.requestId ?? submitted.id ?? token,
+      workspaceId,
+      status: submitted.state ?? 'pending',
+      safetyNumber,
+    };
+  }
+
+  async function e2eeInviteListPending(
+    params: z.output<typeof E2eeInviteListPendingParams>,
+  ): Promise<z.input<typeof E2eeInviteListPendingResult>> {
+    const accountId = deps.getAccountId();
+    if (!accountId) {
+      throw new ContractError('unauthenticated', false);
+    }
+    const material = deps.e2ee.requireUnlocked(params.workspaceId);
+    const upstream = await getUpstream();
+    const reply = await callConvex<{ items?: MemberRequestWire[] }>(
+      deps.bridge,
+      'query',
+      'e2eeMembers:pending',
+      {
+        workspaceId: params.workspaceId,
+        deviceId: material.deviceId,
+      },
+      params.workspaceId,
+    );
+    const secrets = await readLinkSecrets(
+      deps.bridge,
+      accountId,
+      params.workspaceId,
+    );
+    const requests: z.input<typeof E2eePendingJoinRequest>[] = [];
+    for (const item of reply?.items ?? []) {
+      const token = item.offer?.token ?? '';
+      const localSecret = token ? secrets[token]?.linkSecret : undefined;
+      const macStatus = classifyJoinRequestMac(upstream, {
+        localLinkSecret: localSecret,
+        workspaceId: params.workspaceId,
+        genesisHash: material.genesisHash,
+        token,
+        keyPackageHex: item.keyPackageHex,
+        requestMac: item.requestMac,
+      });
+      const safetyNumber = await deriveSafetyNumberFromHex(item.keyPackageHex);
+      requests.push({
+        requestId: item.requestId,
+        accountId: item.accountId,
+        ...(item.applicantName ? { memberName: item.applicantName } : {}),
+        ...(item.applicantEmail ? { memberEmail: item.applicantEmail } : {}),
+        macStatus,
+        safetyNumber,
+        createdAt: item.createdAt ?? now(),
+        expiresAt: item.expiresAt,
+      });
+    }
+    return { requests };
+  }
+
+  async function e2eeInviteDecide(
+    params: z.output<typeof E2eeInviteDecideParams>,
+  ): Promise<z.input<typeof E2eeInviteDecideResult>> {
+    const accountId = deps.getAccountId();
+    if (!accountId) {
+      throw new ContractError('unauthenticated', false);
+    }
+    const material = deps.e2ee.requireUnlocked(params.workspaceId);
+    const upstream = await getUpstream();
+    const request = await callConvex<MemberRequestWire>(
+      deps.bridge,
+      'query',
+      'e2eeMembers:read',
+      {
+        workspaceId: params.workspaceId,
+        deviceId: material.deviceId,
+        requestId: params.requestId,
+      },
+      params.workspaceId,
+    );
+    if (!request || request.workspaceId !== params.workspaceId) {
+      throw new ContractError('e2ee_join_request_not_found', false);
+    }
+    const token = request.offer?.token ?? '';
+    const secrets = await readLinkSecrets(
+      deps.bridge,
+      accountId,
+      params.workspaceId,
+    );
+    const localSecret = token ? secrets[token]?.linkSecret : undefined;
+    const macStatus = classifyJoinRequestMac(upstream, {
+      localLinkSecret: localSecret,
+      workspaceId: params.workspaceId,
+      genesisHash: material.genesisHash,
+      token,
+      keyPackageHex: request.keyPackageHex,
+      requestMac: request.requestMac,
+    });
+
+    if (!params.approve) {
+      await callConvex(
+        deps.bridge,
+        'mutation',
+        'e2eeMembers:reject',
+        {
+          workspaceId: params.workspaceId,
+          deviceId: material.deviceId,
+          requestId: params.requestId,
+        },
+        params.workspaceId,
+      );
+      if (token) {
+        await deleteLinkSecret(
+          deps.bridge,
+          accountId,
+          params.workspaceId,
+          token,
+        );
+      }
+      return { ok: true, status: 'rejected' };
+    }
+
+    // Hard runtime gate: tampered join requests can NEVER be approved.
+    if (macStatus === 'tampered') {
+      throw new ContractError(
+        'e2ee_join_request_tampered',
+        false,
+        'Join request MAC verification failed; approval is blocked',
+      );
+    }
+
+    // Unverified join requests require explicit safety number confirmation.
+    if (macStatus === 'unverified') {
+      const expectedSafety = await deriveSafetyNumberFromHex(
+        request.keyPackageHex,
+      );
+      if (
+        !params.confirmedSafetyNumber ||
+        normalizeSafetyNumber(params.confirmedSafetyNumber) !==
+          normalizeSafetyNumber(expectedSafety)
+      ) {
+        throw new ContractError(
+          'e2ee_safety_number_confirmation_required',
+          false,
+          'Safety number confirmation is required for unverified join requests',
+        );
+      }
+    }
+
+    await callConvex(
+      deps.bridge,
+      'action',
+      'e2eeWorkspaces:appendRecord',
+      {
+        workspaceId: params.workspaceId,
+        deviceId: material.deviceId,
+        requestId: params.requestId,
+        keyPackageHex: request.keyPackageHex,
+        macStatus,
+      },
+      params.workspaceId,
+    );
+
+    // Immediately delete consumed linkSecret after approval.
+    if (token) {
+      await deleteLinkSecret(deps.bridge, accountId, params.workspaceId, token);
+    }
+    return { ok: true, status: 'approved' };
+  }
+
+  /**
+   * Accepts an approved member join checkpoint: verifies the signed ledger via
+   * upstream `e2eeProtocol.verifyLedger`, derives the canonical 32-byte `deviceId`
+   * via `e2eeProtocol.deriveDeviceKeySet`, and installs live `verifiedLedger`.
+   */
+  async function acceptMemberJoinCheckpoint(args: {
+    workspaceId: string;
+    requestId: string;
+    checkpointPosition: number;
+    checkpointHash: string;
+    genesisHash: string;
+    epoch: number;
+    epochKeyBytes?: Uint8Array;
+    seeds?: DeviceKeyTriad;
+  }): Promise<WorkspaceKeyMaterial> {
+    const accountId = deps.getAccountId();
+    if (!accountId) {
+      throw new ContractError('unauthenticated', false);
+    }
+    const upstream = await getUpstream();
+    const claim = await callConvex<MemberRequestWire>(
+      deps.bridge,
+      'query',
+      'e2eeMembers:claim',
+      { workspaceId: args.workspaceId, requestId: args.requestId },
+      args.workspaceId,
+    );
+    if (!claim || claim.state !== 'committed') {
+      throw new ContractError('e2ee_join_not_committed', true);
+    }
+    const history = await callConvex<LedgerHistoryPageWire>(
+      deps.bridge,
+      'action',
+      'e2eeWorkspaces:history',
+      {
+        workspaceId: args.workspaceId,
+        fromPosition: args.checkpointPosition,
+      },
+      args.workspaceId,
+    );
+    const verified = verifySignedLedgerPage(
+      upstream,
+      history,
+      args.genesisHash,
+    );
+
+    const seeds = args.seeds ?? generateDistinctSeeds();
+    const { deviceId } = deriveCanonicalDeviceIdentity(upstream, seeds);
+    const safetyNumber = await deriveSafetyNumberFromHex(deviceId);
+    const resolvedEpoch = args.epoch ?? verified.epoch;
+    const epochKeys = new Map<number, Uint8Array>();
+    const epochKeysBase64: Record<string, string> = {};
+    if (args.epochKeyBytes && args.epochKeyBytes.byteLength === 32) {
+      epochKeys.set(resolvedEpoch, new Uint8Array(args.epochKeyBytes));
+      epochKeysBase64[String(resolvedEpoch)] = bytesToBase64(
+        args.epochKeyBytes,
+      );
+    }
+
+    const sealed: SealedDeviceStatePayload = {
+      v: 2,
+      workspaceId: args.workspaceId,
+      genesisHash: args.genesisHash,
+      deviceId,
+      safetyNumber,
+      epoch: resolvedEpoch,
+      ledgerPosition: verified.ledgerPosition,
+      ledgerHead: verified.ledgerHead,
+      signatureSeedBase64: bytesToBase64(seeds.signatureSeed),
+      encryptionSeedBase64: bytesToBase64(seeds.encryptionSeed),
+      transportSeedBase64: bytesToBase64(seeds.transportSeed),
+      epochKeysBase64,
+    };
+    await sealCustodySlot(deps.bridge, accountId, args.workspaceId, sealed);
+
+    const material: WorkspaceKeyMaterial = {
+      workspaceId: args.workspaceId,
+      accountId,
+      genesisHash: args.genesisHash,
+      deviceId,
+      safetyNumber,
+      epoch: resolvedEpoch,
+      ledgerPosition: verified.ledgerPosition,
+      ledgerHead: verified.ledgerHead,
+      seeds,
+      verifiedLedger: verified.verifiedLedger,
+      epochKeys,
+    };
+    deps.e2ee.installUnlockedMaterial(material);
+    return material;
+  }
+
+  /**
+   * In-place checkpoint replacement for a revoked device:
+   * 1. Verifies replacement credentials cryptographically BEFORE modifying custody
+   *    (pairing code -> upstream `verifyPairingApprovalTag` against `e2eeAccountPairing:claim`;
+   *     recovery bundle -> PBKDF2 + AES-256-GCM decryption & workspace/genesis binding check).
+   * 2. Verifies the signed ledger checkpoint via upstream `verifyLedger` (starting at `checkpointPosition`).
+   * 3. Deletes the revoked `'device.sealed.v2'` slot, seals the canonical 32-byte device identity,
+   *    and installs unlocked material with a live `verifiedLedger`.
+   */
+  async function e2eeReplaceCheckpoint(
+    params: z.output<typeof E2eeReplaceCheckpointParams>,
+  ): Promise<z.input<typeof E2eeReplaceCheckpointResult>> {
+    const accountId = deps.getAccountId();
+    if (!accountId) {
+      throw new ContractError('unauthenticated', false);
+    }
+    const upstream = await getUpstream();
+    if (!params.pairingCode && !params.recoveryBundleJson) {
+      throw new ContractError('e2ee_replacement_credentials_required', false);
+    }
+
+    // 1. Read workspace checkpoint metadata first so credentials can be bound to genesisHash.
+    const described = await callConvex<{
+      genesisHash: string;
+      checkpointPosition: number;
+      checkpointHash: string;
+      epoch: number;
+      epochKeyBase64?: string;
+    }>(
+      deps.bridge,
+      'query',
+      'e2eeWorkspaces:describe',
+      { workspaceId: params.workspaceId },
+      params.workspaceId,
+    );
+    if (!described || !described.genesisHash || !described.checkpointHash) {
+      throw new ContractError('e2ee_checkpoint_unavailable', true);
+    }
+
+    let recoveredEpochKey: Uint8Array | undefined;
+    let recoveredSeeds: DeviceKeyTriad | undefined;
+
+    // 2. Cryptographically verify the replacement credential BEFORE clearing custody or unlocking.
+    if (params.pairingCode) {
+      const parsedPairing = upstream.e2eeProtocol.parsePairingString(
+        params.pairingCode,
+      );
+      if (parsedPairing._tag !== 'Success') {
+        throw new ContractError('e2ee_invalid_pairing_code', false);
+      }
+      const secret = parsedPairing.success as Uint8Array;
+      const keysRes = upstream.e2eeProtocol.derivePairingKeys(secret);
+      secret.fill(0);
+      if (keysRes._tag !== 'Success') {
+        throw new ContractError('e2ee_invalid_pairing_code', false);
+      }
+      const pairingKeys = keysRes.success;
+      try {
+        const claim = await callConvex<PairingApprovalClaimWire>(
+          deps.bridge,
+          'query',
+          'e2eeAccountPairing:claim',
+          {
+            lookupId: bytesToHex(pairingKeys.lookupId),
+            workspaceId: params.workspaceId,
+          },
+          params.workspaceId,
+        );
+        if (
+          !claim ||
+          claim.status !== 'approved' ||
+          !claim.approval ||
+          !claim.approvalTagHex
+        ) {
+          throw new ContractError('e2ee_pairing_approval_required', false);
+        }
+        const approval = {
+          requestDigest: hexToBytes(claim.approval.requestDigestHex),
+          approverDeviceId: hexToBytes(claim.approval.approverDeviceIdHex),
+          rows: claim.approval.rows.map((row) => ({
+            genesis: hexToBytes(row.genesisHex),
+            admissionRecordHash: hexToBytes(row.admissionRecordHashHex),
+          })),
+        };
+        const matchesGenesis = claim.approval.rows.some(
+          (row) =>
+            row.genesisHex.toLowerCase() ===
+            described.genesisHash.toLowerCase(),
+        );
+        if (!matchesGenesis) {
+          throw new ContractError('e2ee_pairing_workspace_mismatch', false);
+        }
+        const tagVerify = upstream.e2eeProtocol.verifyPairingApprovalTag(
+          pairingKeys,
+          approval,
+          hexToBytes(claim.approvalTagHex),
+        );
+        if (tagVerify._tag !== 'Success') {
+          throw new ContractError('e2ee_pairing_approval_invalid', false);
+        }
+        if (claim.epochKeyBase64) {
+          const rawKey = base64ToBytes(claim.epochKeyBase64);
+          if (rawKey.byteLength === 32) {
+            recoveredEpochKey = rawKey;
+          }
+        }
+      } finally {
+        upstream.e2eeProtocol.disposePairingKeys(pairingKeys);
+      }
+    } else if (params.recoveryBundleJson) {
+      const decrypted = await verifyAndDecryptRecoveryBundle(
+        params.recoveryBundleJson,
+        params.password,
+        params.workspaceId,
+        described.genesisHash,
+      );
+      recoveredEpochKey = decrypted.epochKeyBytes;
+      recoveredSeeds = decrypted.seeds;
+    }
+
+    // 3. Fetch signed ledger starting from checkpointPosition (never position-0 replay when checkpointPosition > 0)
+    //    and cryptographically verify via upstream `verifyLedger`.
+    const checkpointPosition = described.checkpointPosition ?? 0;
+    const history = await callConvex<LedgerHistoryPageWire>(
+      deps.bridge,
+      'action',
+      'e2eeWorkspaces:history',
+      {
+        workspaceId: params.workspaceId,
+        fromPosition: checkpointPosition,
+      },
+      params.workspaceId,
+    );
+    const verified = verifySignedLedgerPage(
+      upstream,
+      history,
+      described.genesisHash,
+    );
+
+    // 4. Only after both credential & ledger verification pass, clear the revoked `'device.sealed.v2'` slot.
+    deps.e2ee.haltWorkspace(
+      params.workspaceId,
+      'locked',
+      'replacing_checkpoint',
+    );
+    await deps.bridge.custody({
+      operation: 'deleteSlot',
+      accountId,
+      workspaceId: params.workspaceId,
+      slot: CUSTODY_SLOT_NAME,
+    });
+
+    // 5. Derive canonical 32-byte device ID from independent device seeds & seal into custody.
+    const seeds = recoveredSeeds ?? generateDistinctSeeds();
+    const { deviceId } = deriveCanonicalDeviceIdentity(upstream, seeds);
+    const safetyNumber = await deriveSafetyNumberFromHex(deviceId);
+    const resolvedEpoch = described.epoch ?? verified.epoch;
+    const epochKeys = new Map<number, Uint8Array>();
+    const epochKeysBase64: Record<string, string> = {};
+    const epochKeyBytes =
+      recoveredEpochKey ??
+      (described.epochKeyBase64
+        ? base64ToBytes(described.epochKeyBase64)
+        : undefined);
+    if (epochKeyBytes && epochKeyBytes.byteLength === 32) {
+      epochKeys.set(resolvedEpoch, new Uint8Array(epochKeyBytes));
+      epochKeysBase64[String(resolvedEpoch)] = bytesToBase64(epochKeyBytes);
+    }
+
+    const sealed: SealedDeviceStatePayload = {
+      v: 2,
+      workspaceId: params.workspaceId,
+      genesisHash: described.genesisHash,
+      deviceId,
+      safetyNumber,
+      epoch: resolvedEpoch,
+      ledgerPosition: verified.ledgerPosition,
+      ledgerHead: verified.ledgerHead,
+      signatureSeedBase64: bytesToBase64(seeds.signatureSeed),
+      encryptionSeedBase64: bytesToBase64(seeds.encryptionSeed),
+      transportSeedBase64: bytesToBase64(seeds.transportSeed),
+      epochKeysBase64,
+    };
+    await sealCustodySlot(deps.bridge, accountId, params.workspaceId, sealed);
+
+    const material: WorkspaceKeyMaterial = {
+      workspaceId: params.workspaceId,
+      accountId,
+      genesisHash: described.genesisHash,
+      deviceId,
+      safetyNumber,
+      epoch: resolvedEpoch,
+      ledgerPosition: verified.ledgerPosition,
+      ledgerHead: verified.ledgerHead,
+      seeds,
+      verifiedLedger: verified.verifiedLedger,
+      epochKeys,
+    };
+    deps.e2ee.installUnlockedMaterial(material);
+
+    return {
+      ok: true,
+      state: 'unlocked',
+      epoch: resolvedEpoch,
+    };
+  }
+
+  return {
+    e2eeInviteCreate,
+    e2eeInviteJoin,
+    e2eeInviteListPending,
+    e2eeInviteDecide,
+    e2eeReplaceCheckpoint,
+    acceptMemberJoinCheckpoint,
+  };
+}
+
+export function createRuntimeMemberHandlers(ctx: RuntimeContext) {
+  const bridge: E2eeHostBridge = {
+    custody: (params) => ctx.channel.request('e2eeCustody', params),
+    cloud: (params) => ctx.channel.request('e2eeCloud', params),
+    emitState: (event) => ctx.channel.emit('e2eeStateChanged', event),
+  };
+  if (!ctx.e2ee) return {};
+  return createE2eeMemberService({
+    bridge,
+    e2ee: ctx.e2ee,
+    getAccountId: () => ctx.state.userId,
+  });
+}
