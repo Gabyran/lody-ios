@@ -256,9 +256,19 @@ test('PR-5 #s= link invite verifies with upstream 0.21 HMAC-SHA256, derives cano
       };
     }
     if (params.path === 'e2eeWorkspaces:appendRecord') {
-      const req = requests.get(params.args.requestId);
-      if (req) req.state = 'committed';
-      return { ok: true, status: 200, value: { ok: true } };
+      if (params.args.evidenceHex) {
+        for (const req of requests.values()) {
+          req.state = 'committed';
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        value: { status: 'committed', recordHash: '0'.repeat(64) },
+      };
+    }
+    if (params.path === 'e2eeMailbox:put') {
+      return { ok: true, status: 200, value: null };
     }
     if (params.path === 'e2eeWorkspaces:history') {
       return {
@@ -299,7 +309,7 @@ test('PR-5 #s= link invite verifies with upstream 0.21 HMAC-SHA256, derives cano
   const inviteeService = createE2eeMemberService({
     bridge: inviteeBridge,
     e2ee: inviteeE2ee,
-    getAccountId: () => 'bob_1',
+    getAccountId: () => 'k97b0btest00001',
     loadUpstream: async () => upstream,
   });
 
@@ -308,7 +318,16 @@ test('PR-5 #s= link invite verifies with upstream 0.21 HMAC-SHA256, derives cano
     workspaceId,
     role: 'member',
   });
-  assert.ok(created.inviteUrl.includes(`#s=${created.shareSecret}`));
+  assert.ok(created.inviteUrl.includes(`#e2ee=`));
+  assert.ok(
+    created.inviteUrl.includes(`&s=${encodeURIComponent(created.shareSecret)}`),
+  );
+  const frag = new URLSearchParams(created.inviteUrl.split('#')[1] ?? '');
+  const publicOffer = JSON.parse(frag.get('e2ee') ?? '{}');
+  assert.equal(publicOffer.version, 2);
+  assert.equal(publicOffer.token, created.invitationId);
+  assert.equal('signature' in publicOffer, false);
+  assert.equal('genesisRecordHex' in publicOffer, false);
   assert.ok(
     upstream.e2eeMember.parseMemberLinkSecret(created.shareSecret) !== null,
   );
@@ -325,11 +344,16 @@ test('PR-5 #s= link invite verifies with upstream 0.21 HMAC-SHA256, derives cano
   assert.equal(joined.workspaceId, workspaceId);
   const storedReq = requests.get('req_1');
   assert.match(storedReq.requestMac, /^[0-9a-f]{64}$/);
-  // Verify submitted keyPackage carries canonical 32-byte (64-hex) deviceId.
-  const decodedPkg = JSON.parse(
-    Buffer.from(storedReq.keyPackageHex, 'hex').toString('utf8'),
+  // Verify submitted keyPackage decodes via real upstream `decodeMemberKeyPackage`
+  // and carries a canonical 32-byte (64-hex) deviceId.
+  const decodedPkg = upstream.e2eeMember.decodeMemberKeyPackage(
+    storedReq.keyPackageHex,
   );
-  assert.match(decodedPkg.deviceId, /^[0-9a-f]{64}$/);
+  assert.equal(decodedPkg.version, 2);
+  assert.match(
+    bytesToHex(upstream.e2eeProtocol.deviceIdOf(decodedPkg.request.keyBundle)),
+    /^[0-9a-f]{64}$/,
+  );
   assert.equal(
     upstream.e2eeMember.verifyMemberJoinRequestMac({
       linkSecret: created.shareSecret,
@@ -489,7 +513,7 @@ test('PR-5 tampered requestMac or substituted keyPackageHex triggers tampered st
   const inviteeService = createE2eeMemberService({
     bridge: inviteeBridge,
     e2ee: new E2eeSessionController(inviteeBridge),
-    getAccountId: () => 'mallory_1',
+    getAccountId: () => 'k97ma110ry00001',
     loadUpstream: async () => upstream,
   });
 
@@ -607,7 +631,14 @@ test('PR-5 email invite without linkSecret is unverified and requires matching s
       };
     }
     if (params.path === 'e2eeWorkspaces:appendRecord') {
-      return { ok: true, status: 200, value: { ok: true } };
+      return {
+        ok: true,
+        status: 200,
+        value: { status: 'committed', recordHash: '0'.repeat(64) },
+      };
+    }
+    if (params.path === 'e2eeMailbox:put') {
+      return { ok: true, status: 200, value: null };
     }
     return { ok: false, status: 404, errorCode: 'unknown' };
   };
@@ -634,7 +665,7 @@ test('PR-5 email invite without linkSecret is unverified and requires matching s
   const inviteeService = createE2eeMemberService({
     bridge: inviteeBridge,
     e2ee: new E2eeSessionController(inviteeBridge),
-    getAccountId: () => 'carol_1',
+    getAccountId: () => 'k97car01test001',
     loadUpstream: async () => upstream,
   });
 
@@ -760,19 +791,22 @@ test('PR-5 e2eeReplaceCheckpoint enforces pairing approval tag + recovery bundle
   assert.equal(custody.deleteCalls.length, 0);
 
   // 2. Tampered approval tag must be rejected BEFORE clearing custody.
+  const encodedApprovalRes =
+    upstream.e2eeProtocol.encodePairingApproval(validApprovalObj);
+  assert.equal(encodedApprovalRes._tag, 'Success');
+  const encodedApprovalHex = bytesToHex(encodedApprovalRes.success);
   const badTag = new Uint8Array(validTagRes.success);
   badTag[0] ^= 0xff;
   pairingClaimResponse = {
     status: 'approved',
-    approval: {
-      requestDigestHex: bytesToHex(validApprovalObj.requestDigest),
-      approverDeviceIdHex: bytesToHex(validApprovalObj.approverDeviceId),
-      rows: validApprovalObj.rows.map((r) => ({
-        genesisHex: bytesToHex(r.genesis),
-        admissionRecordHashHex: bytesToHex(r.admissionRecordHash),
-      })),
-    },
-    approvalTagHex: bytesToHex(badTag),
+    approvals: [
+      {
+        approvalHex: encodedApprovalHex,
+        approvalTagHex: bytesToHex(badTag),
+        invitations: [{ workspaceId, genesisHash: fx.genesisHash }],
+        publishedAt: Date.now(),
+      },
+    ],
   };
   await assert.rejects(
     () => service.e2eeReplaceCheckpoint({ workspaceId, pairingCode }),
@@ -822,7 +856,7 @@ test('PR-5 e2eeReplaceCheckpoint enforces pairing approval tag + recovery bundle
     custody.deleteCalls.includes(`alice_1:${workspaceId}:${CUSTODY_SLOT_NAME}`),
     `Must delete ${CUSTODY_SLOT_NAME}, not a wrong slot name`,
   );
-  assert.equal(historyCalls[0].fromPosition, 258);
+  assert.equal(historyCalls[0].fromIndex, 258);
 
   const unlocked = e2ee.requireUnlocked(workspaceId);
   assert.equal(unlocked.deviceId, fx.deviceIdHex);
@@ -863,7 +897,9 @@ test('PR-5 e2eeReplaceCheckpoint enforces pairing approval tag + recovery bundle
   assert.equal(verifiedIntent, true);
 
   // 5. Valid pairing approval tag also succeeds cleanly.
-  pairingClaimResponse.approvalTagHex = bytesToHex(validTagRes.success);
+  pairingClaimResponse.approvals[0].approvalTagHex = bytesToHex(
+    validTagRes.success,
+  );
   const pairingReplaced = await service.e2eeReplaceCheckpoint({
     workspaceId,
     pairingCode,
