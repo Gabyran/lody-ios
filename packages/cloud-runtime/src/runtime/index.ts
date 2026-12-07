@@ -95,6 +95,12 @@ import { registerSharing } from './handlers/sharing.ts';
 import { registerStatusView } from './handlers/status-view.ts';
 import { registerToday } from './handlers/today.ts';
 import { registerE2ee } from './handlers/e2ee.ts';
+import { E2eeSessionController } from './e2ee-session.ts';
+import {
+  createCiphertextRepoStorageCall,
+  createStreamsPayloadProtectionResolver,
+  signWorkspaceExecutionIntent,
+} from './e2ee-transport.ts';
 import {
   createTailReader,
   streamsWebSocket,
@@ -185,11 +191,18 @@ const delay = (ms: number, signal: AbortSignal) =>
     }, ms);
     signal.addEventListener('abort', abort, { once: true });
   });
+const e2eeSession = new E2eeSessionController({
+  custody: (params) => channel.request('e2eeCustody', params),
+  cloud: (params) => channel.request('e2eeCloud', params),
+  emitState: (event) => channel.emit('e2eeStateChanged', event),
+});
 const state: RuntimeState = {
   workspace: '',
   userId: '',
   workspaceReadOnly: false,
   nativeRepoStorage: false,
+  workspaceMode: 'plaintext',
+  genesisHash: undefined,
   metaReplica: undefined,
   presence: unknownPresence,
   knownProjects: [],
@@ -351,10 +364,25 @@ async function ensureWorkspaceRepo(
           accountId,
           workspaceId,
           getGrant: scopedGrant,
+          ...(state.workspaceMode === 'e2ee'
+            ? {
+                payloadProtectionNamespace: workspaceId,
+                payloadProtection: createStreamsPayloadProtectionResolver(
+                  e2eeSession,
+                  workspaceId,
+                ),
+              }
+            : {}),
           ...(useNativeStorage
             ? {
-                nativeStorage: (params) =>
-                  channel.request('repoStorage', params),
+                nativeStorage:
+                  state.workspaceMode === 'e2ee'
+                    ? createCiphertextRepoStorageCall(
+                        e2eeSession,
+                        workspaceId,
+                        (params) => channel.request('repoStorage', params),
+                      )
+                    : (params) => channel.request('repoStorage', params),
               }
             : {}),
         });
@@ -2028,6 +2056,11 @@ const ctx: RuntimeContext = {
     stopPresence?.();
     stopPresence = undefined;
     state.getLiveSessionPresence = undefined;
+  },
+  e2ee: e2eeSession,
+  signIntent: async (input) => {
+    if (state.workspaceMode !== 'e2ee') return undefined;
+    return signWorkspaceExecutionIntent(e2eeSession, input);
   },
 };
 registerLifecycle(ctx);
