@@ -992,4 +992,81 @@ final class TodayTests: XCTestCase {
     XCTAssertTrue(secondaryNav.isNavigationBarHidden)
     XCTAssertTrue(compactNav.interactivePopGestureRecognizer?.delegate is PageHeaderPopGestureDelegate)
   }
+
+  func testTodayStoreE2EEGateAllowsUnlockedSurvivesEncryptionObservedAndDisposesOnRevoke() {
+    let wsId = "ws-today-e2ee-\(UUID().uuidString)"
+    let genesis = String(repeating: "e", count: 64)
+    defer { E2EESessionStore.shared.clearAll() }
+
+    // 1. Locked .e2ee blocks Today.
+    E2EESessionStore.shared.apply(RuntimeContract.E2eeStateEvent(
+      workspaceId: wsId,
+      state: .locked,
+      genesisHash: genesis
+    ))
+    let state = SessionListState(userId: "u1", workspaceId: wsId)
+    let source = SessionSource(changes: [], read: { state }, write: { _, _, _ in })
+    let service = TodayService(
+      listDates: { _, _ in ["2026-12-07"] },
+      openPage: { ws, user, date, _ in
+        TodayPageModel(
+          workspaceId: ws,
+          userId: user,
+          date: date,
+          visible: [],
+          isEmpty: true,
+          canUndo: false,
+          canRedo: false,
+          syncState: .live,
+          revision: 1,
+          snapshotBase64: nil
+        )
+      },
+      closePage: { _, _, _ in },
+      closeAll: {},
+      getSubtree: { _, _, _, _ in fatalError("unused") },
+      runCommand: { _, _, _, _ in fatalError("unused") },
+      extract: { _, _, _, _, _ in fatalError("unused") },
+      appendSession: { _, _, _, _, _ in ("n1", nil) },
+      readLocalSnapshot: { _, _, _, _ in nil },
+      writeLocalSnapshot: { _, _, _, _, _, _ in },
+      listLocalDates: { _, _, _ in [] },
+      workspaceMode: { _ in .e2ee }
+    )
+    let store = TodayStore(
+      workspaceId: wsId,
+      accountUserId: "u1",
+      ownerUserId: "u1",
+      anchorDate: "2026-12-07",
+      source: source,
+      service: service
+    )
+    defer { store.dispose() }
+    store.start()
+    XCTAssertFalse(store.isPlaintext, "Locked .e2ee workspace must block TodayStore")
+
+    // 2. Unlocking .e2ee enables TodayStore automatically via .lodyE2EESessionStoreDidChange.
+    E2EESessionStore.shared.apply(RuntimeContract.E2eeStateEvent(
+      workspaceId: wsId,
+      state: .unlocked,
+      genesisHash: genesis,
+      epoch: 0
+    ))
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    XCTAssertTrue(store.isPlaintext, "Unlocked .e2ee workspace must allow TodayStore")
+
+    // 3. Re-posting .lodyWorkspaceEncryptionObserved while already unlocked must NOT dispose TodayStore.
+    NotificationCenter.default.post(name: .lodyWorkspaceEncryptionObserved, object: wsId)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    XCTAssertTrue(store.isPlaintext, "Encryption observation while unlocked must not dispose TodayStore")
+
+    // 4. Transitioning to .revoked via .lodyE2EESessionStoreDidChange must dispose and block TodayStore.
+    E2EESessionStore.shared.apply(RuntimeContract.E2eeStateEvent(
+      workspaceId: wsId,
+      state: .revoked,
+      genesisHash: genesis
+    ))
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    XCTAssertFalse(store.isPlaintext, "Revoked .e2ee workspace must dispose and block TodayStore")
+  }
 }

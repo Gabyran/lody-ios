@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Effect } from 'effect';
+import { build } from 'esbuild';
+import { LoroDoc } from 'loro-crdt/base64';
+import { editAttachments } from '../../../../packages/cloud-runtime/src/runtime/edit-session.ts';
 import {
   assertDistinctDeviceSeeds,
   base64ToBytes,
@@ -16,12 +19,15 @@ import {
   createCiphertextRepoStorageCall,
   createStreamsPayloadProtectionResolver,
   downloadEncryptedAttachmentViaHost,
+  encryptedWorkspaceNamespace,
+  mapRoomToResource,
   openDocumentFrame,
   openEncryptedRpcResponse,
   readEncryptedSnapshot,
   sealDocumentFrame,
   sealEncryptedRpcRequest,
   signWorkspaceExecutionIntent,
+  streamIdToStreamsRoomIdentity,
   stripAttachmentSecrets,
   uploadEncryptedAttachmentViaHost,
   verifyWorkspaceExecutionIntent,
@@ -183,8 +189,63 @@ test('Desktop/Web <-> iOS bit-for-bit interop: verified ledger, Streams update b
   assert.equal(activated.state, 'unlocked');
   assert.equal(activated.epoch, 0);
 
-  // 2. Desktop/Web seals a Loro Streams update frame (header 3) using raw upstream makeStreamsUpdateBinding.
-  const resource = `${workspaceId}:s:sess-interop`;
+  // 2. Desktop/Web seals a Loro Streams update frame (header 3) using raw upstream makeStreamsUpdateBinding
+  // with canonical LodyAI/Lody namespace (`lody-e2ee:<genesisHash>`) and room resource (`doc:session-<id>`).
+  assert.equal(
+    encryptedWorkspaceNamespace(genesisHash),
+    `lody-e2ee:${genesisHash}`,
+  );
+  assert.throws(
+    () => encryptedWorkspaceNamespace(workspaceId),
+    (err) => err?.code === 'e2ee_invalid_genesis',
+  );
+  assert.deepEqual(mapRoomToResource(workspaceId, { kind: 'meta' }), {
+    resource: 'meta',
+    model: 'flock',
+  });
+  assert.deepEqual(
+    mapRoomToResource(workspaceId, {
+      kind: 'doc',
+      docId: 'session-sess-interop',
+    }),
+    { resource: 'doc:session-sess-interop', model: 'loro' },
+  );
+  assert.deepEqual(
+    mapRoomToResource(workspaceId, {
+      kind: 'flock',
+      flockDocId: `${workspaceId}:wf:workspace`,
+    }),
+    { resource: `flock:${workspaceId}:wf:workspace`, model: 'flock' },
+  );
+  assert.deepEqual(
+    streamIdToStreamsRoomIdentity(workspaceId, `${workspaceId}:meta`),
+    { kind: 'meta' },
+  );
+  assert.deepEqual(
+    streamIdToStreamsRoomIdentity(workspaceId, `${workspaceId}:s:sess-interop`),
+    { kind: 'doc', docId: 'session-sess-interop' },
+  );
+  assert.deepEqual(
+    streamIdToStreamsRoomIdentity(
+      workspaceId,
+      `${workspaceId}:td:user1:2026-12-07`,
+    ),
+    { kind: 'doc', docId: 'today-user1-2026-12-07' },
+  );
+  assert.deepEqual(
+    streamIdToStreamsRoomIdentity(workspaceId, `${workspaceId}:schedule:sch-1`),
+    { kind: 'doc', docId: 'schedule-sch-1' },
+  );
+  assert.deepEqual(
+    streamIdToStreamsRoomIdentity(workspaceId, `${workspaceId}:wf:workspace`),
+    { kind: 'flock', flockDocId: `${workspaceId}:wf:workspace` },
+  );
+  assert.throws(
+    () => streamIdToStreamsRoomIdentity(workspaceId, `${workspaceId}:unknown`),
+    (err) => err?.code === 'e2ee_unmapped_stream',
+  );
+
+  const resource = 'doc:session-sess-interop';
   const desktopPayload = new TextEncoder().encode(
     'hello-from-desktop-e2ee-0.21',
   );
@@ -668,4 +729,163 @@ test('encrypted attachment host delegation validates manifest and strips secrets
   };
   await stripAttachmentSecrets(copy);
   assert.equal('encryption' in copy, false);
+});
+
+test('project.ts and edit-session.ts preserve encryption manifest on image, image_group, file, queued, and edit attachments', async () => {
+  const bundle = await build({
+    entryPoints: ['packages/cloud-runtime/src/runtime/project.ts'],
+    bundle: true,
+    format: 'esm',
+    platform: 'browser',
+    write: false,
+  });
+  const { projectSession } = await import(
+    `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`
+  );
+
+  const fileManifest = {
+    v: 1,
+    key: 'aa'.repeat(32),
+    resourceId: 'bb'.repeat(16),
+    kind: 'file',
+    sizeBytes: 2048,
+    fileName: 'secret.pdf',
+    mimeType: 'application/pdf',
+    parts: ['part_file_0'],
+  };
+  const imageManifest = {
+    v: 1,
+    key: 'cc'.repeat(32),
+    resourceId: 'dd'.repeat(16),
+    kind: 'image',
+    sizeBytes: 4096,
+    fileName: 'secret.png',
+    mimeType: 'image/png',
+    parts: ['part_img_0'],
+  };
+
+  const doc = new LoroDoc();
+  const entries = doc.getList('history');
+  entries.push({
+    id: 'turn-user-1',
+    role: 'user',
+    status: 'completed',
+    items: [
+      {
+        id: 'item-file-1',
+        type: 'file',
+        fileId: 'part_file_0',
+        fileName: 'secret.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 2048,
+        transport: 'r2',
+        encryption: fileManifest,
+      },
+      {
+        id: 'item-img-1',
+        type: 'image',
+        imageId: 'part_img_0',
+        fileName: 'secret.png',
+        mimeType: 'image/png',
+        sizeBytes: 4096,
+        width: 800,
+        height: 600,
+        transport: 'r2',
+        encryption: imageManifest,
+      },
+      {
+        id: 'item-group-1',
+        type: 'image_group',
+        images: [
+          {
+            imageId: 'part_img_0',
+            fileName: 'secret.png',
+            width: 800,
+            height: 600,
+            encryption: imageManifest,
+          },
+        ],
+      },
+    ],
+  });
+  const queue = doc.getMovableList('mq');
+  queue.push({
+    id: 'q-1',
+    userTurnId: 'q-1',
+    task: 'follow up',
+    acpSessionConfig: {
+      inputBlocks: [
+        { type: 'text', text: 'follow up' },
+        {
+          type: 'file',
+          fileId: 'part_file_0',
+          fileName: 'secret.pdf',
+          mimeType: 'application/pdf',
+          sizeBytes: 2048,
+          transport: 'r2',
+          encryption: fileManifest,
+        },
+        {
+          type: 'image',
+          imageId: 'part_img_0',
+          fileName: 'secret.png',
+          mimeType: 'image/png',
+          sizeBytes: 4096,
+          width: 800,
+          height: 600,
+          encryption: imageManifest,
+        },
+      ],
+    },
+  });
+  doc.commit();
+
+  const projected = projectSession(doc, 'sess-enc-1', 'live');
+  const entry = projected.entries.find((e) => e.id === 'turn-user-1');
+  assert.ok(entry);
+  const fileItem = entry.items.find((i) => i.type === 'file');
+  assert.deepEqual(fileItem.file.encryption, fileManifest);
+  const imgItem = entry.items.find((i) => i.type === 'image');
+  assert.deepEqual(imgItem.image.encryption, imageManifest);
+  const grpItem = entry.items.find((i) => i.type === 'image_group');
+  assert.deepEqual(grpItem.images[0].encryption, imageManifest);
+
+  const queued = projected.queuedMessages?.find((q) => q.id === 'q-1');
+  assert.ok(queued);
+  assert.equal(queued.attachments.length, 2);
+  assert.deepEqual(queued.attachments[0].encryption, fileManifest);
+  assert.deepEqual(queued.attachments[1].encryption, imageManifest);
+
+  const editable = editAttachments({
+    id: 'turn-user-1',
+    role: 'user',
+    items: [
+      {
+        type: 'file',
+        fileId: 'part_file_0',
+        fileName: 'secret.pdf',
+        mimeType: 'application/pdf',
+        sizeBytes: 2048,
+        transport: 'r2',
+        sha256: 'ee'.repeat(32),
+        textPreview: false,
+        uploadedAt: 1700000000000,
+        encryption: fileManifest,
+      },
+      {
+        type: 'image',
+        imageId: 'part_img_0',
+        fileName: 'secret.png',
+        mimeType: 'image/png',
+        sizeBytes: 4096,
+        width: 800,
+        height: 600,
+        transport: 'r2',
+        encryption: imageManifest,
+      },
+    ],
+  });
+  assert.equal(editable.length, 2);
+  assert.deepEqual(editable[0].encryption, fileManifest);
+  assert.deepEqual(editable[1].encryption, imageManifest);
 });

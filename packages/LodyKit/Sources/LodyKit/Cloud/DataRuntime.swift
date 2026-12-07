@@ -59,6 +59,7 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
   var shareTasks: [String: Task<Void, Never>] = [:]
   var e2eeCloudTasks: [String: Task<Void, Never>] = [:]
   var e2eeAttachmentTasks: [String: Task<Void, Never>] = [:]
+  var cachedE2EEAttachmentToken: (workspaceId: String, token: String, expiresAt: Date)?
   var health = RuntimeHealth()
   private var pingPending = false
   var workspace: String?
@@ -132,11 +133,23 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
     guard WorkspaceModePins.shared.allowsRuntime(workspace) else { stop(); return }
     if self.workspace != workspace || self.userId != userId {
       dropPendingSessionWrites()
+      cachedE2EEAttachmentToken = nil
       sessionId = nil; sessionHistoryStart = nil; sessionHistoryAnchorId = nil; sessionSnapshot = nil; retainedSessions = []; reservedSessions = []; billing.clear()
     }
     disposeView()
     self.userId = userId; cacheErrorShown = false
     self.workspace = workspace; self.workspaceGenesisHash = genesisHash; self.owner = owner; health = RuntimeHealth()
+    E2EESessionStore.shared.attachmentTokenRefresher = { [weak self] wsId in
+      guard let self, self.workspace == wsId else { return nil }
+      if let cached = self.cachedE2EEAttachmentToken,
+         cached.workspaceId == wsId,
+         !cached.token.isEmpty,
+         cached.expiresAt > Date() {
+        E2EESessionStore.shared.setAttachmentToken(workspaceId: wsId, token: cached.token, expiresAt: cached.expiresAt)
+        return cached.token
+      }
+      return E2EESessionStore.shared.attachmentToken(for: wsId)
+    }
     backgrounded = UIApplication.shared.applicationState == .background
     if backgrounded { publish("background", reason: "paused") }
     else {
@@ -147,6 +160,7 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
   func stop(owner: String? = nil) {
     if let owner, self.owner != owner { return }
     dropPendingSessionWrites()
+    cachedE2EEAttachmentToken = nil
     workspace = nil; workspaceGenesisHash = nil; sessionId = nil; sessionHistoryStart = nil; sessionHistoryAnchorId = nil; retainedSessions = []; reservedSessions = []; userId = ""; billing.clear(); disposeView(); publish("stopped", reason: "unsubscribe")
   }
   private static let pendingStorageClearKey = "lody.runtime.pendingIndexedDBClear"
@@ -622,11 +636,11 @@ final class DataRuntime: NSObject, WKScriptMessageHandler, WKNavigationDelegate 
       recordSessionTrace(value)
     case .todayPageUpdated(let value):
       guard let workspace, workspace == value.workspaceId,
-            WorkspaceModePins.shared.mode(workspace) == .plaintext else { return }
+            E2EESessionStore.shared.allowsWorkspaceContent(workspace, mode: WorkspaceModePins.shared.mode(workspace)) else { return }
       NotificationCenter.default.post(name: .lodyTodayPageUpdated, object: value)
     case .todayDatesChanged(let value):
       guard let workspace, workspace == value.workspaceId,
-            WorkspaceModePins.shared.mode(workspace) == .plaintext else { return }
+            E2EESessionStore.shared.allowsWorkspaceContent(workspace, mode: WorkspaceModePins.shared.mode(workspace)) else { return }
       NotificationCenter.default.post(name: .lodyTodayDatesChanged, object: value)
     case .diagnostic(let value):
       #if DEBUG

@@ -10,9 +10,22 @@ import type { E2eeSessionController } from '../e2ee-session.ts';
 import type { ExecutionIntentInput } from '../e2ee-transport.ts';
 import { sessionFileRootMounts } from '../../protocol/session-file-roots.ts';
 
+export type RuntimeGrant = Grant & {
+  /** Scoped Streams bucket id (`'lody'` for plaintext, `LORO_STREAMS_E2EE_CONTENT_BUCKET_ID` for `.e2ee`). */
+  bucketId?: string;
+  /** Short-lived attachment-only grant returned by `e2eeContent:contentStreamsToken`. */
+  attachmentToken?: string;
+  /** True when the workspace is in `.e2ee` mode. */
+  encrypted?: boolean;
+  /** Wraps a direct `StreamsClient` with fail-closed LSCE v2 payload protection for `.e2ee` workspaces. */
+  protectStreamsClient?: (
+    streamId: string,
+    client: StreamsClient,
+  ) => StreamsClient;
+};
 export type RuntimeChannel = ReturnType<typeof createChannel>;
 export type MetaReplica = { flock: Flock; client: StreamsClient };
-export type GrantProvider = (() => Promise<Grant>) & {
+export type GrantProvider = (() => Promise<RuntimeGrant>) & {
   invalidate?: (failedToken?: string) => void;
 };
 
