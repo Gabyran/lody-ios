@@ -283,6 +283,192 @@ export interface E2eeManagementDeps {
   readonly session: E2eeSessionController;
   readonly bridge: E2eeHostBridge;
   readonly getAccountId: () => string;
+  /** Optional recipient threshold for staging epoch envelopes via `e2eeEpochStaging:stageGroup` (defaults to 50). */
+  readonly epochStagingThreshold?: number;
+}
+
+export const EPOCH_STAGING_BATCH_THRESHOLD = 50;
+
+/**
+ * Queries `query e2eeMailbox:batchStatus` (chunked to at most 100 slots per call)
+ * and summarizes delivery health for active devices at `epoch`.
+ */
+export async function queryMailboxBatchDeliverySummary(
+  bridge: E2eeHostBridge,
+  args: {
+    readonly workspaceId: string;
+    readonly credential?: string;
+    readonly genesisHash: string;
+    readonly epoch: number;
+    readonly recipientDeviceIds: readonly string[];
+  },
+): Promise<
+  | {
+      readonly installed: number;
+      readonly pending: number;
+      readonly needsRepair: number;
+    }
+  | undefined
+> {
+  if (!args.credential || args.recipientDeviceIds.length === 0) {
+    return undefined;
+  }
+  const genesis = args.genesisHash.toLowerCase();
+  const uniqueRecipients = [
+    ...new Set(args.recipientDeviceIds.map((d) => d.toLowerCase())),
+  ];
+  let installed = 0;
+  let pending = 0;
+  let needsRepair = 0;
+  let anySucceeded = false;
+
+  for (let offset = 0; offset < uniqueRecipients.length; offset += 100) {
+    const chunk = uniqueRecipients.slice(offset, offset + 100);
+    const slots = chunk.map((recipient) => ({
+      genesis,
+      epoch: args.epoch,
+      recipient,
+    }));
+    const reply = await bridge.cloud({
+      transport: 'convex',
+      kind: 'query',
+      path: 'e2eeMailbox:batchStatus',
+      workspaceId: args.workspaceId,
+      args: {
+        workspaceId: args.workspaceId,
+        credential: args.credential,
+        slots,
+      },
+    });
+    if (!reply.ok || !Array.isArray(reply.value)) {
+      continue;
+    }
+    anySucceeded = true;
+    for (const row of reply.value) {
+      if (!row || typeof row !== 'object') continue;
+      const status = (row as { status?: unknown }).status;
+      if (status === 'InstallationReported') {
+        installed += 1;
+      } else if (status === 'EnvelopeStored') {
+        pending += 1;
+      } else if (status === 'NeedsEnvelope') {
+        needsRepair += 1;
+      }
+    }
+  }
+  return anySucceeded ? { installed, pending, needsRepair } : undefined;
+}
+
+/**
+ * Stages a batch of epoch envelopes for large-workspace rotation using upstream
+ * `ownEpochStagedGroup` + `encodeEpochStagedGroup` via `mutation e2eeEpochStaging:stageGroup`.
+ */
+export async function stageEpochGroupBatch(
+  bridge: E2eeHostBridge,
+  upstream: Awaited<ReturnType<typeof loadUpstreamE2ee>>,
+  args: {
+    readonly workspaceId: string;
+    readonly credential: string;
+    readonly group: unknown;
+    readonly round?: string;
+    readonly includeReadback?: boolean;
+  },
+): Promise<{
+  readonly ok: boolean;
+  readonly group?: unknown;
+  readonly errorCode?: string;
+}> {
+  const { e2eeHost } = upstream;
+  const owned = e2eeHost.ownEpochStagedGroup(args.group);
+  if (owned._tag !== 'Success') {
+    throw new ContractError('e2ee_epoch_staging_invalid_group', false);
+  }
+  const encoded = e2eeHost.encodeEpochStagedGroup(owned.success);
+  const reply = await bridge.cloud({
+    transport: 'convex',
+    kind: 'mutation',
+    path: 'e2eeEpochStaging:stageGroup',
+    workspaceId: args.workspaceId,
+    args: {
+      workspaceId: args.workspaceId,
+      credential: args.credential,
+      group: encoded,
+      ...(args.round !== undefined ? { round: args.round } : {}),
+      ...(args.includeReadback ? { includeReadback: true } : {}),
+    },
+  });
+  if (!reply.ok) {
+    return {
+      ok: false,
+      errorCode: reply.errorCode ?? 'e2ee_epoch_staging_failed',
+    };
+  }
+  const val =
+    reply.value && typeof reply.value === 'object'
+      ? (reply.value as { ok?: unknown; group?: unknown })
+      : undefined;
+  return {
+    ok: val?.ok === true,
+    ...(val?.group !== undefined ? { group: val.group } : {}),
+  };
+}
+
+/**
+ * Releases staging capacity (`e2eeEpochStaging:releaseGroupCapacity`) or deletes
+ * a lost-race staged group (`e2eeEpochStaging:deleteGroup`) so large-workspace
+ * staging quota never leaks on commit failure or epoch contention.
+ */
+export async function cleanupEpochStagedGroup(
+  bridge: E2eeHostBridge,
+  upstream: Awaited<ReturnType<typeof loadUpstreamE2ee>>,
+  args: {
+    readonly workspaceId: string;
+    readonly credential: string;
+    readonly key: unknown;
+    readonly occupied?: { readonly epoch: number; readonly commitment: string };
+  },
+): Promise<boolean> {
+  const { e2eeHost } = upstream;
+  const wireKeyRes = e2eeHost.ownEpochStagedGroupKey(args.key);
+  if (wireKeyRes._tag !== 'Success') return false;
+  const key = wireKeyRes.success;
+
+  if (
+    args.occupied &&
+    args.occupied.epoch === key.epoch &&
+    /^[0-9a-f]{64}$/.test(args.occupied.commitment) &&
+    args.occupied.commitment !== key.commitment
+  ) {
+    const reply = await bridge.cloud({
+      transport: 'convex',
+      kind: 'mutation',
+      path: 'e2eeEpochStaging:deleteGroup',
+      workspaceId: args.workspaceId,
+      args: {
+        workspaceId: args.workspaceId,
+        credential: args.credential,
+        key,
+        occupied: {
+          epoch: args.occupied.epoch,
+          commitment: args.occupied.commitment,
+        },
+      },
+    });
+    return reply.ok;
+  }
+
+  const reply = await bridge.cloud({
+    transport: 'convex',
+    kind: 'mutation',
+    path: 'e2eeEpochStaging:releaseGroupCapacity',
+    workspaceId: args.workspaceId,
+    args: {
+      workspaceId: args.workspaceId,
+      credential: args.credential,
+      key,
+    },
+  });
+  return reply.ok;
 }
 
 export interface E2eeManagementController {
@@ -450,14 +636,29 @@ export function createE2eeManagementController(
         };
       });
 
+      const currentEpoch = Number(inspected?.epoch?.number ?? material.epoch);
+      const deliverySummary = await queryMailboxBatchDeliverySummary(
+        deps.bridge,
+        {
+          workspaceId,
+          credential: material.deviceCredential,
+          genesisHash: material.genesisHash,
+          epoch: currentEpoch,
+          recipientDeviceIds: devices
+            .filter((d) => !d.revoked)
+            .map((d) => d.deviceId),
+        },
+      ).catch(() => undefined);
+
       return {
         workspaceId,
         genesisHash: material.genesisHash,
-        epoch: Number(inspected?.epoch?.number ?? material.epoch),
+        epoch: currentEpoch,
         ownDeviceId: material.deviceId,
         safetyNumber: material.safetyNumber,
         devices,
         members,
+        ...(deliverySummary ? { deliverySummary } : {}),
       };
     },
 
@@ -711,6 +912,126 @@ export function createE2eeManagementController(
           >,
         );
 
+      const stagingThreshold =
+        deps.epochStagingThreshold ?? EPOCH_STAGING_BATCH_THRESHOLD;
+      const nextDevices = (
+        nextLedger as {
+          inspectState?: () => { devices?: ReadonlyMap<string, unknown> };
+        }
+      )?.inspectState?.()?.devices;
+      const peerRecipientIds: string[] = [];
+      if (nextDevices instanceof Map) {
+        for (const recipientDeviceIdHex of nextDevices.keys()) {
+          if (
+            recipientDeviceIdHex.toLowerCase() !== ownDeviceHex.toLowerCase()
+          ) {
+            peerRecipientIds.push(recipientDeviceIdHex);
+          }
+        }
+      }
+
+      // Large-workspace epoch staging write path: when peer recipients >= threshold,
+      // stage envelopes via `e2eeEpochStaging:stageGroup` before submitting the
+      // signed ledger record; on commit failure or epoch race, clean up via
+      // `deleteGroup` (if a competing commitment won) or `releaseGroupCapacity`.
+      const commitmentHex = bytesToHex(commitmentRes.success.toBytes());
+      let stagedKey:
+        | {
+            readonly genesis: string;
+            readonly epoch: number;
+            readonly commitment: string;
+            readonly recordHash: string;
+          }
+        | undefined;
+      if (
+        peerRecipientIds.length >= stagingThreshold &&
+        material.deviceCredential
+      ) {
+        const stagedEnvelopes: Array<{
+          readonly recipient: string;
+          readonly frame: Uint8Array;
+        }> = [];
+        for (const recipientDeviceIdHex of peerRecipientIds) {
+          try {
+            const delivery = await sealEpochEnvelopeForRecipient(upstream, {
+              material,
+              recipientDeviceIdHex,
+              epoch: nextEpoch,
+              epochKey: nextEpochKeyRes.success,
+              ledger: nextLedger,
+            });
+            stagedEnvelopes.push({
+              recipient: recipientDeviceIdHex.toLowerCase(),
+              frame: hexToBytes(delivery.frameHex),
+            });
+          } catch {
+            // Isolate per-recipient failures
+          }
+        }
+        if (stagedEnvelopes.length > 0) {
+          const candidateKey = {
+            genesis: material.genesisHash.toLowerCase(),
+            epoch: nextEpoch,
+            commitment: commitmentHex,
+            recordHash: nextHeadHex,
+          };
+          const stageRes = await stageEpochGroupBatch(deps.bridge, upstream, {
+            workspaceId,
+            credential: material.deviceCredential,
+            group: {
+              ...candidateKey,
+              record: signedRecord,
+              envelopes: stagedEnvelopes,
+            },
+            includeReadback: true,
+          });
+          if (stageRes.ok) {
+            stagedKey = candidateKey;
+          }
+        }
+      }
+
+      const cleanupStagedOnFailure = async () => {
+        if (!stagedKey || !material.deviceCredential) return;
+        let occupied:
+          { readonly epoch: number; readonly commitment: string } | undefined;
+        try {
+          const latest = await deps.session.refreshWorkspaceLedger(workspaceId);
+          const latestEpoch = (
+            latest.material.verifiedLedger as {
+              inspectState?: () => {
+                epoch?: {
+                  number?: number;
+                  keyCommitment?: { toBytes?: () => Uint8Array };
+                };
+              };
+            }
+          )?.inspectState?.()?.epoch;
+          const winBytes = latestEpoch?.keyCommitment?.toBytes?.();
+          if (
+            latestEpoch?.number === stagedKey.epoch &&
+            winBytes instanceof Uint8Array &&
+            winBytes.length === 32
+          ) {
+            const winCommitment = bytesToHex(winBytes);
+            if (winCommitment !== stagedKey.commitment) {
+              occupied = {
+                epoch: stagedKey.epoch,
+                commitment: winCommitment,
+              };
+            }
+          }
+        } catch {
+          // Best-effort refresh; fall back to releaseGroupCapacity.
+        }
+        await cleanupEpochStagedGroup(deps.bridge, upstream, {
+          workspaceId,
+          credential: material.deviceCredential,
+          key: stagedKey,
+          ...(occupied ? { occupied } : {}),
+        }).catch(() => {});
+      };
+
       // Submit any due writer prefix records + the signed operation record via exact
       // `@lody/cloud-api` `action e2eeWorkspaces:appendRecord` (`{ workspaceId, requestId, recordHex }`).
       for (const prefix of prefixRecords) {
@@ -726,6 +1047,7 @@ export function createE2eeManagementController(
           },
         });
         if (!prefixReply.ok) {
+          await cleanupStagedOnFailure();
           nextEpochKeyBytes.fill(0);
           throw new ContractError(
             prefixReply.errorCode ?? 'e2ee_append_record_failed',
@@ -744,10 +1066,17 @@ export function createE2eeManagementController(
           recordHex: bytesToHex(signedRecord),
         },
       });
-      if (!appendReply.ok) {
+      const appendStatus =
+        appendReply.value && typeof appendReply.value === 'object'
+          ? (appendReply.value as { status?: string }).status
+          : undefined;
+      if (!appendReply.ok || appendStatus === 'conflict') {
+        await cleanupStagedOnFailure();
         nextEpochKeyBytes.fill(0);
         throw new ContractError(
-          appendReply.errorCode ?? 'e2ee_append_record_failed',
+          appendStatus === 'conflict'
+            ? 'e2ee_append_record_conflict'
+            : (appendReply.errorCode ?? 'e2ee_append_record_failed'),
           true,
         );
       }
@@ -797,20 +1126,10 @@ export function createE2eeManagementController(
       });
 
       // Distribute the new epoch key to every other active device (personal, machine, recovery)
-      // in nextLedger via `prepareEpochEnvelope` + `mutation e2eeMailbox:put` so multi-device
-      // peers and CLI daemons never get stuck in `awaiting_keys` after Tag 7/8/12.
-      const nextDevices = (
-        nextLedger as {
-          inspectState?: () => { devices?: ReadonlyMap<string, unknown> };
-        }
-      )?.inspectState?.()?.devices;
-      if (nextDevices instanceof Map) {
-        for (const recipientDeviceIdHex of nextDevices.keys()) {
-          if (
-            recipientDeviceIdHex.toLowerCase() === ownDeviceHex.toLowerCase()
-          ) {
-            continue;
-          }
+      // in nextLedger via `prepareEpochEnvelope` + `mutation e2eeMailbox:put` when not already
+      // staged via `e2eeEpochStaging:stageGroup`.
+      if (!stagedKey && peerRecipientIds.length > 0) {
+        for (const recipientDeviceIdHex of peerRecipientIds) {
           try {
             const delivery = await sealEpochEnvelopeForRecipient(upstream, {
               material,
