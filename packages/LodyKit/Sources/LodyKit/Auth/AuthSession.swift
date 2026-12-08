@@ -157,6 +157,18 @@ final class AuthSession {
     await save(current, generation: generation)
   }
 
+  /// Drops a deleted workspace from the account list.
+  /// Callers in E2EE flows clear `E2EESessionStore` separately; `WorkspaceModePins`
+  /// `.e2ee` pins are intentionally preserved so the workspace ID can never be downgraded.
+  func removeDeletedWorkspace(id: String) async {
+    guard var current = self.account else { return }
+    let generation = LocalStore.shared.generation
+    current.workspaces.removeAll { $0.id == id }
+    self.account = current
+    publish()
+    await save(current, generation: generation)
+  }
+
   private func begin(_ work: @escaping @MainActor (Int) async -> Void) async {
     modeRefresh?.cancel(); modeRefresh = nil
     let previous = current
